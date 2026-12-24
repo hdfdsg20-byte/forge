@@ -7,6 +7,7 @@ import forge.ai.NamedDiscard;
 import forge.ai.PlayerControllerAi;
 import forge.ai.simulation.GameStateEvaluator.Score;
 import forge.game.Game;
+import forge.game.GameActionUtil;
 import forge.util.AITimeoutTracker;
 import forge.game.card.Card;
 import forge.game.phase.PhaseType;
@@ -194,13 +195,24 @@ public class GameSimulator {
     private SpellAbility findSaInSimGame(final SpellAbility sa) {
         // is already an ability from sim game
         if (sa.getHostCard().getGame().equals(this.simGame)) {
+            if (hasAlternateAdditionalCost(sa) && matchAlternateAdditionalCost(sa,
+                    sa.getHostCard().getAllPossibleAbilities(aiPlayer, true), aiPlayer) == null) {
+                return null;
+            }
             return sa;
         }
         Card origHostCard = sa.getHostCard();
         Card hostCard = copier.find(origHostCard);
         String desc = sa.getDescription();
 
-        SpellAbility result = saMatcher(hostCard.getAllPossibleAbilities(aiPlayer, true), desc);
+        final List<SpellAbility> candidates = hostCard.getAllPossibleAbilities(aiPlayer, true);
+        // Unlike a normal alternate casting cost, "as an additional cost, X or Y" is
+        // expanded separately by the native candidate picker. A description-prefix match
+        // to the unexpanded spell silently drops that mandatory payment in a fork.
+        if (hasAlternateAdditionalCost(sa)) {
+            return matchAlternateAdditionalCost(sa, candidates, aiPlayer);
+        }
+        SpellAbility result = saMatcher(candidates, desc);
 
         if (result == null && Boolean.getBoolean("flatmc.trace")) {
             System.err.println("[sim] no match for: " + desc + " in " + hostCard.getAllPossibleAbilities(aiPlayer, true) + " / unfiltered "
@@ -211,6 +223,52 @@ public class GameSimulator {
         }
 
         return result;
+    }
+
+    static boolean hasAlternateAdditionalCost(final SpellAbility source) {
+        return source.isSpell() && source.getHostCard().getKeywords().stream()
+                .anyMatch(k -> k.getOriginal().startsWith("AlternateAdditionalCost:"));
+    }
+
+    /** Rebuild native alternatives, then require the selected complete cost to survive the copy. */
+    private static SpellAbility matchAlternateAdditionalCost(final SpellAbility source,
+            final Iterable<SpellAbility> bases, final Player payer) {
+        for (final SpellAbility base : bases) {
+            if (!base.isSpell()) {
+                continue;
+            }
+            for (final SpellAbility candidate : GameActionUtil.getAdditionalCostSpell(base)) {
+                if (!source.getDescription().startsWith(candidate.getDescription())) {
+                    continue;
+                }
+                final SpellAbility copy = SpellAbilityChoiceCopier.copyCastChoices(source, candidate, payer);
+                if (copy != null && samePrintedCost(source, copy)) {
+                    return copy;
+                }
+            }
+        }
+        // Do not guess or silently cast the unexpanded base ability.
+        return null;
+    }
+
+    static boolean samePrintedCost(final SpellAbility first, final SpellAbility second) {
+        if (first.getPayCosts() == null || second.getPayCosts() == null
+                || !first.getPayCosts().toSimpleString().equals(second.getPayCosts().toSimpleString())) {
+            return false;
+        }
+        final var a = first.getPayCosts().getCostParts();
+        final var b = second.getPayCosts().getCostParts();
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (int i = 0; i < a.size(); i++) {
+            if (a.get(i).getClass() != b.get(i).getClass()
+                    || !Objects.equals(a.get(i).getType(), b.get(i).getType())
+                    || !Objects.equals(a.get(i).getAmount(), b.get(i).getAmount())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private SpellAbility saMatcher(Iterable<SpellAbility> candidates, String desc) {

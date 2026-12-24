@@ -1509,8 +1509,9 @@ public class ChangeZoneAi extends SpellAbilityAi {
                     CardCollection originalList = new CardCollection(list);
                     boolean mustTargetFiltered = StaticAbilityMustTarget.filterMustTargetCards(ai, list, sa);
 
+                    final CardCollection removalChoices = preferPayableWardTargets(ai, sa, list);
                     choice = origin.contains(ZoneType.Battlefield)
-                            ? ComputerUtilCard.getBestRemovalTargetAI(ai, list)
+                            ? ComputerUtilCard.getBestRemovalTargetAI(ai, removalChoices)
                             : ComputerUtilCard.getMostExpensivePermanentAI(list);
                     if (choice.isCreature() && origin.contains(ZoneType.Graveyard)) {
                         // Karmic Guide can chain another creature
@@ -1590,6 +1591,30 @@ public class ChangeZoneAi extends SpellAbilityAi {
         }
 
         return true;
+    }
+
+    /** Prefer targets whose mana-only Ward can actually be paid when choosing a removal trigger.
+     * This is a preference, not a legality restriction: a mandatory trigger still must choose a legal
+     * warded target when it has no affordable alternative. The caller has already enforced MustTarget.
+     * Don't approximate nonmana or mixed Ward costs, nor multi-target combined payments here. */
+    private static CardCollection preferPayableWardTargets(final Player ai, final SpellAbility sa,
+            final CardCollection candidates) {
+        if (!sa.isTrigger() || sa.getMaxTargets() != 1 || !sa.isCounterableBy(null)
+                || candidates.size() < 2) {
+            return candidates;
+        }
+        final CardCollection affordable = CardLists.filter(candidates, c -> {
+            if (!c.isInPlay() || !c.getController().isOpponentOf(ai) || !c.hasKeyword(Keyword.WARD)) {
+                return true;
+            }
+            final Cost ward = ComputerUtilCard.getTotalWardCost(c);
+            if (!ward.hasOnlySpecificCostType(CostPartMana.class)) {
+                return true;
+            }
+            // Pay as an ability-resolution cost, not the cost of casting the Aura (already paid).
+            return ComputerUtilMana.canPayManaCost(new ManaCostBeingPaid(ward.getTotalMana()), sa, ai, true);
+        });
+        return affordable.isEmpty() ? candidates : affordable;
     }
 
     /**

@@ -581,6 +581,11 @@ public final class GameActionUtil {
     }
 
     public static List<SpellAbility> getAdditionalCostSpell(final SpellAbility sa) {
+        return getAdditionalCostSpell(sa, true);
+    }
+
+    /** Rebuild printed additional-cost choices for an already-paid stack copy when requirePlayable is false. */
+    public static List<SpellAbility> getAdditionalCostSpell(final SpellAbility sa, final boolean requirePlayable) {
         final List<SpellAbility> abilities = Lists.newArrayList(sa);
         if (sa.isSpell()) {
             final Card source = sa.getHostCard();
@@ -596,7 +601,7 @@ public final class GameActionUtil {
                         final Cost cost = new Cost(s, false);
                         newSA.setDescription(sa.getDescription() + " (Additional cost: " + cost.toSimpleString() + ")");
                         newSA.getPayCosts().add(cost);
-                        if (newSA.canPlay()) {
+                        if (!requirePlayable || newSA.canPlay()) {
                             abilities.add(newSA);
                         }
                     }

@@ -42,6 +42,7 @@ import forge.game.player.Player;
 import forge.game.spellability.AbilityManaPart;
 import forge.game.spellability.SpellAbility;
 import forge.game.spellability.SpellAbilityRestriction;
+import forge.game.staticability.StaticAbilityMode;
 import forge.game.trigger.Trigger;
 import forge.game.trigger.TriggerType;
 import forge.util.Expressions;
@@ -167,6 +168,13 @@ public final class OpeningHand {
         if (TidePlan.isTideDeck(ai)) {
             return TidePlan.keepsHand(kept, finalSize); // High Tide: lands and the pieces of the loop, not the generic score
         }
+        // A seven-card aggro hand with two ordinary lands should not rely on two further land draws
+        // merely to cast its only colour-compatible card. Preserve the existing colour-only gate for
+        // slower decks, smaller hands and costs that this narrow calculation cannot model.
+        if (finalSize == 7 && plan != null && plan.archetype == DeckPlan.Archetype.AGGRO
+                && plan.combos.primary() == null && !hasAffordableEarlySpell(kept, lib)) {
+            return false;
+        }
         final double score = score(kept, lib, onPlay, plan);
         return score >= keepBar(finalSize);
     }
@@ -237,6 +245,56 @@ public final class OpeningHand {
         return !(size >= 6 && lands >= size - 1);
     }
 
+    /** A narrow quantity check for a two-basic-land aggressive opening; not a draw or timing forecast. */
+    static boolean hasAffordableEarlySpell(final CardCollectionView kept, final Library lib) {
+        if (kept.stream().filter(Card::isBasicLand).count() != 2
+                || kept.stream().anyMatch(c -> c.isLand() && !c.isBasicLand() || isMdfcLand(c))) {
+            return true;
+        }
+        for (final Card c : kept) {
+            if (c.isLand()) {
+                continue;
+            }
+            // Do not reject an unmodelled cheap cast, alternate face, discounted spell or hand ability.
+            if (!ordinaryOpeningCost(c)) {
+                return true;
+            }
+        }
+        return new HandMana(kept, lib).allocate(sources -> castsWith(kept, sources, true));
+    }
+
+    static boolean hasAffordableEarlySpell(final CardCollectionView kept, final Player ai) {
+        return hasAffordableEarlySpell(kept, new Library(ai));
+    }
+
+    private static boolean ordinaryOpeningCost(final Card c) {
+        if (c.isModal() || c.isSplitCard() || c.isAdventureCard() || c.getManaCost().isNoCost()
+                || c.getManaCost().countX() > 0 || c.hasKeyword(Keyword.AFFINITY)
+                || c.hasKeyword(Keyword.CONVOKE) || c.hasKeyword(Keyword.IMPROVISE)
+                || c.hasKeyword(Keyword.DELVE) || c.hasKeyword(Keyword.OFFERING)
+                || c.hasKeyword(Keyword.CYCLING) || c.hasKeyword(Keyword.TYPECYCLING)
+                || c.hasKeyword(Keyword.FORETELL) || c.hasKeyword(Keyword.PLOT)
+                || c.hasKeyword(Keyword.SUSPEND) || c.hasKeyword(Keyword.MORPH)
+                || c.hasKeyword(Keyword.MEGAMORPH)) {
+            return false;
+        }
+        for (final ManaCostShard shard : c.getManaCost()) {
+            if (shard.isPhyrexian() || shard.isOr2Generic()) {
+                return false;
+            }
+        }
+        if (c.getStaticAbilities().stream().anyMatch(sa -> sa.checkMode(StaticAbilityMode.ReduceCost)
+                || sa.checkMode(StaticAbilityMode.AlternativeCost))) {
+            return false;
+        }
+        final List<SpellAbility> spells = spellsOf(c);
+        if (spells.size() != 1 || !spells.get(0).isBasicSpell() || !isSimpleFodderSpell(spells.get(0))) {
+            return false;
+        }
+        return c.getSpellAbilities().stream().noneMatch(sa -> !sa.isSpell() && sa.getRestrictions() != null
+                && sa.getRestrictions().getZone() == ZoneType.Hand);
+    }
+
     /**
      * Whether a spell of the hand can be cast with the colours of the lands in it (#12984: a Plains and green one-drops).
      * A colour that the deck makes plentifully may still come, but a hand whose every spell waits for it is no keep.
@@ -258,7 +316,7 @@ public final class OpeningHand {
         if (!spell) {
             return !unplayableAura; // only lands are judged by the other rules; dead Auras are not lands
         }
-        return new HandMana(kept, lib).allocate(sources -> castsWith(kept, sources));
+        return new HandMana(kept, lib).allocate(sources -> castsWith(kept, sources, false));
     }
 
     /**
@@ -488,11 +546,31 @@ public final class OpeningHand {
     }
 
     /** Whether a spell of the hand can be paid with this mana, one mana for each coloured pip. */
-    private static boolean castsWith(final CardCollectionView kept, final List<ManaUnit> pool) {
+    private static boolean castsWith(final CardCollectionView kept, final List<ManaUnit> pool,
+                                     final boolean nearTerm) {
         for (final Card c : kept) {
             if (!c.isLand() && !isMdfcLand(c) && !isCreatureAura(c)
                     && c.getManaCost().canBePaidWithAvailable(colorsFor(pool, c, kept)) // hybrid shards: either colour pays
-                    && canPayPips(pool, c, kept)) {
+                    && canPayPips(pool, c, kept)
+                    && (!nearTerm || canPayNearTerm(pool, c, kept))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Full normal mana payment, or just one generic mana short (one additional land drop). */
+    private static boolean canPayNearTerm(final List<ManaUnit> pool, final Card card,
+                                           final CardCollectionView hand) {
+        final ManaCost cost = card.getManaCost();
+        final List<ManaCostShard> shards = new ArrayList<>();
+        for (final ManaCostShard shard : cost) {
+            shards.add(shard);
+        }
+        for (final SpellAbility spell : spellsOf(card)) {
+            if (canPay(pool, cost, spell, null, hand, Collections.emptySet())
+                    || cost.getGenericCost() > 0 && hasPayment(pool, shards, cost.getGenericCost() - 1,
+                    spell, null, hand, Collections.emptySet())) {
                 return true;
             }
         }

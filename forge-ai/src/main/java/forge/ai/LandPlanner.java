@@ -17,6 +17,9 @@ import forge.game.card.CardCollectionView;
 import forge.game.card.CardLists;
 import forge.game.cost.Cost;
 import forge.game.cost.CostPayLife;
+import forge.game.cost.CostSacrifice;
+import forge.game.cost.CostTap;
+import forge.game.keyword.KeywordInterface;
 import forge.game.keyword.Keyword;
 import forge.game.player.Player;
 import forge.game.replacement.ReplacementEffect;
@@ -153,6 +156,8 @@ public final class LandPlanner {
         final double weight;
         /** The card to cast, null for a made-up spell. */
         final Card card;
+        /** Unconditional one-unit creature mana available after this spell has been cast for a full turn. */
+        final byte nextTurnMana;
 
         Spell(final String name, final byte[] coloured, final int generic, final double weight) {
             this(name, coloured, generic, weight, null);
@@ -160,6 +165,7 @@ public final class LandPlanner {
 
         Spell(final String name, final byte[] coloured, final int generic, final double weight, final Card card) {
             this.card = card;
+            this.nextTurnMana = simpleNextTurnMana(card);
             this.name = name;
             this.coloured = coloured;
             this.generic = generic;
@@ -317,15 +323,17 @@ public final class LandPlanner {
     /** Spells cast as early as the sources allow, each worth less the later it is cast; plus the library colour bonus. */
     static double score(final List<Src> srcs, final List<Spell> spells, final double[] demand) {
         final boolean[] done = new boolean[spells.size()];
+        final List<Src> projected = new ArrayList<>(srcs);
         double total = 0;
         for (int t = 0; t < HORIZON; t++) {
-            final List<Src> avail = availableOn(srcs, t);
+            final List<Src> avail = availableOn(projected, t);
             final List<byte[]> coloured = new ArrayList<>();
             int generic = 0;
             for (final Spell sp : castOn(avail, spells, done)) {
                 coloured.add(sp.coloured);
                 generic += sp.generic;
                 total += sp.weight * DECAY[t];
+                addProjectedSource(projected, sp, t);
             }
             total -= painCost(avail, coloured, generic);
         }
@@ -359,6 +367,64 @@ public final class LandPlanner {
         return avail;
     }
 
+    /** Add the source after paying the spell's cost, never while choosing spells on its summoning-sick turn. */
+    private static void addProjectedSource(final List<Src> projected, final Spell spell, final int turn) {
+        if (spell.nextTurnMana != 0 && turn + 1 < HORIZON) {
+            projected.add(new Src(spell.nextTurnMana, turn + 1));
+        }
+    }
+
+    /**
+     * Only intrinsic, unconditional, unrestricted, one-unit tap-for-mana creatures with a normal mana-only spell.
+     * Leave painful, variable, conditional, sacrificing and other unmodelled abilities to the existing evaluation.
+     * Like the existing battlefield-source forecast, this models the known sequence, not a promise of survival.
+     */
+    private static byte simpleNextTurnMana(final Card card) {
+        if (card == null || !card.isCreature() || card.isLand() || card.getManaCost().isNoCost()
+                || card.getManaCost().countX() > 0) {
+            return 0;
+        }
+        if (card.getKeywords().stream().anyMatch(k -> k.getOriginal().startsWith("AlternateAdditionalCost"))) {
+            return 0;
+        }
+        final List<SpellAbility> spells = new ArrayList<>();
+        for (final SpellAbility sa : card.getSpellAbilities()) {
+            if (sa.isSpell()) {
+                spells.add(sa);
+            }
+        }
+        if (spells.size() != 1 || !spells.get(0).isBasicSpell() || spells.get(0).getPayCosts() == null
+                || !spells.get(0).getPayCosts().isOnlyManaCost()) {
+            return 0;
+        }
+        byte mask = 0;
+        for (final SpellAbility mana : card.getManaAbilities()) {
+            final Cost cost = mana.getPayCosts();
+            final AbilityManaPart mp = mana.getManaPart();
+            if (!mana.isIntrinsic() || mana.getSubAbility() != null || mp == null || cost == null
+                    || cost.getCostParts().size() != 1 || !(cost.getCostParts().get(0) instanceof CostTap)
+                    || !mp.getManaRestrictions().isEmpty() || !mp.getExtraManaRestriction().isEmpty()
+                    || !"1".equals(mana.getParamOrDefault("Amount", "1"))
+                    || mana.getMapParams().keySet().stream().anyMatch(k -> !Set.of("AB", "Cost", "Produced",
+                    "Amount", "SpellDescription", "StackDescription", "Description").contains(k))) {
+                continue;
+            }
+            final String produced = mp.getOrigProduced();
+            if ("Any".equals(produced)) {
+                mask |= ManaAtom.WHITE | ManaAtom.BLUE | ManaAtom.BLACK | ManaAtom.RED | ManaAtom.GREEN;
+            } else if (produced.matches("[WUBRGC]") || produced.matches("Combo [WUBRGC]( [WUBRGC])*")) {
+                for (int i = 0; i < TYPE_LETTERS.length; i++) {
+                    for (final String token : produced.split(" ")) {
+                        if (TYPE_LETTERS[i].equals(token)) {
+                            mask |= TYPE_BITS[i];
+                        }
+                    }
+                }
+            }
+        }
+        return mask;
+    }
+
     /** The spells not {@code done} yet that the sources of a turn can pay together, best first; marks them done. */
     private static List<Spell> castOn(final List<Src> avail, final List<Spell> spells, final boolean[] done) {
         final List<Spell> cast = new ArrayList<>();
@@ -389,9 +455,10 @@ public final class LandPlanner {
 
     static Past before(final List<Src> srcs, final List<Spell> spells, final int turn) {
         final boolean[] done = new boolean[spells.size()];
+        final List<Src> projected = new ArrayList<>(srcs);
         final Past past = new Past();
         for (int t = 0; t < turn; t++) {
-            final List<Src> avail = availableOn(srcs, t);
+            final List<Src> avail = availableOn(projected, t);
             final List<byte[]> coloured = new ArrayList<>();
             int generic = 0;
             for (final Spell sp : castOn(avail, spells, done)) {
@@ -400,6 +467,7 @@ public final class LandPlanner {
                 if (sp.card != null) {
                     past.cast.add(sp.card);
                 }
+                addProjectedSource(projected, sp, t);
             }
             past.painLife += (int) Math.round(painCost(avail, coloured, generic) / LIFE_COST);
         }
@@ -550,7 +618,7 @@ public final class LandPlanner {
             if (c.isLand() || c.isAura() && !auraHasATarget(ai, c)) {
                 continue;
             }
-            addSpell(out, c, 0, 1.0);
+            addSpell(out, c, ai, 0, 1.0);
         }
         for (final Card c : ai.getCardsIn(ZoneType.Command)) {
             if (c.isCommander() && !c.isLand()) {
@@ -560,7 +628,7 @@ public final class LandPlanner {
                 } catch (final RuntimeException e) {
                     tax = 0;
                 }
-                addSpell(out, c, tax, 1.5); // the card the deck is built around is worth getting online
+                addSpell(out, c, ai, tax, 1.5); // the card the deck is built around is worth getting online
             }
         }
         out.sort((a, b) -> Double.compare(b.weight, a.weight));
@@ -595,8 +663,9 @@ public final class LandPlanner {
         return !restricted; // an Aura whose script names no target restriction is left as it was
     }
 
-    private static void addSpell(final List<Spell> out, final Card c, final int extraGeneric, final double factor) {
-        final ManaCost cost = c.getManaCost();
+    private static void addSpell(final List<Spell> out, final Card c, final Player ai,
+                                 final int extraGeneric, final double factor) {
+        final ManaCost cost = plannedManaCost(c, ai);
         if (cost == null || cost.isNoCost()) {
             return;
         }
@@ -621,8 +690,51 @@ public final class LandPlanner {
         for (int i = 0; i < arr.length; i++) {
             arr[i] = coloured.get(i);
         }
-        final int cmc = Math.min(8, Math.max(1, cost.getCMC()));
+        final int cmc = Math.min(8, Math.max(1, c.getManaCost().getCMC()));
         out.add(new Spell(c.getName(), arr, generic, (60 + 30 * cmc) * factor, c));
+    }
+
+    /**
+     * Price a mandatory choice of sacrifice or extra mana. If no currently legal sacrifice can pay the
+     * additional cost, use the actual mana alternative. Do not invent future fodder; a later real position
+     * will re-evaluate the cheaper option. Other additional-cost combinations remain unchanged.
+     */
+    private static ManaCost plannedManaCost(final Card card, final Player ai) {
+        final ManaCost printed = card.getManaCost();
+        if (printed == null || printed.isNoCost()) {
+            return printed;
+        }
+        for (final KeywordInterface kw : card.getKeywords()) {
+            final String original = kw.getOriginal();
+            if (!original.startsWith("AlternateAdditionalCost:")) {
+                continue;
+            }
+            final SpellAbility base = card.getFirstSpellAbility();
+            if (base == null || !base.isSpell()) {
+                return printed;
+            }
+            final SpellAbility spell = base.copy();
+            spell.setActivatingPlayer(ai);
+            ManaCost extraMana = null;
+            boolean hasSacrifice = false;
+            boolean canSacrifice = false;
+            for (final String option : original.split(":", 2)[1].split(":")) {
+                final Cost cost = new Cost(option, false);
+                if (cost.getCostParts().size() == 1 && cost.getCostParts().get(0) instanceof CostSacrifice) {
+                    hasSacrifice = true;
+                    canSacrifice |= cost.canPay(spell, ai, false);
+                } else if (cost.isOnlyManaCost() && cost.getCostMana() != null && extraMana == null
+                        && cost.getCostMana().getMana().countX() == 0) {
+                    extraMana = cost.getCostMana().getMana();
+                } else {
+                    return printed; // other choices are not modelled by this narrow adjustment
+                }
+            }
+            if (hasSacrifice && !canSacrifice && extraMana != null) {
+                return ManaCost.combine(printed, extraMana);
+            }
+        }
+        return printed;
     }
 
     /** How much of its spells the library has a pip of each colour for, 0..1 (WUBRG order). */

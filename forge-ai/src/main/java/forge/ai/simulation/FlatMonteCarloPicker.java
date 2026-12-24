@@ -15,6 +15,8 @@ import forge.game.phase.PhaseType;
 import forge.game.player.Player;
 import forge.game.spellability.SpellAbility;
 import forge.game.spellability.TargetRestrictions;
+import forge.game.staticability.StaticAbility;
+import forge.game.staticability.StaticAbilityMode;
 import forge.game.trigger.Trigger;
 import forge.game.trigger.TriggerType;
 import forge.game.zone.MagicStack;
@@ -2130,7 +2132,7 @@ public final class FlatMonteCarloPicker {
             return own;
         }
         final PhaseHandler ph = simGame.getPhaseHandler();
-        if (!ph.devAdvanceThroughTurnEnd(PhaseType.MAIN1, () -> GameSimulator.resolveStack(simGame, simOpp))
+        if (!ph.devAdvanceThroughTurnEnd(PhaseType.MAIN1, () -> resolveLookaheadPhase(simGame, simOpp, cfg))
                 && !simGame.isGameOver()) {
             return own; // not simulatable (reversed turn order): the end-of-turn estimate stands
         }
@@ -2142,10 +2144,10 @@ public final class FlatMonteCarloPicker {
             later = own + LOOKAHEAD_WIN_BONUS;
         } else {
             if (ph.isPlayerTurn(simOpp)) {
-                playOut(simGame, simOpp, playoutPlays);
+                playOutLookahead(simGame, simOpp, playoutPlays, cfg);
                 if (!simGame.isGameOver() && ph.getPhase().isBefore(PhaseType.MAIN2)) {
-                    ph.devAdvanceToPhase(PhaseType.MAIN2, () -> GameSimulator.resolveStack(simGame, simAi));
-                    playOut(simGame, simOpp, playoutPlays);
+                    ph.devAdvanceToPhase(PhaseType.MAIN2, () -> resolveLookaheadPhase(simGame, simAi, cfg));
+                    playOutLookahead(simGame, simOpp, playoutPlays, cfg);
                 }
             }
             if (simGame.isGameOver() || !simAi.isInGame()) {
@@ -2160,6 +2162,27 @@ public final class FlatMonteCarloPicker {
         }
         final long blended = own + (later - own) * cfg.opponentLookaheadPercent / 100;
         return Math.max(LOSS_VALUE + 1, Math.min(WIN_VALUE - 1, blended));
+    }
+
+    /** Opposing plays in next-turn lookahead get the same response windows as our own plays. */
+    private static void playOutLookahead(final Game simGame, final Player simOpp, final int maxPlays, final Config cfg) {
+        if (cfg.opponentResponses) {
+            playOut(simGame, simOpp, maxPlays, cfg);
+        } else {
+            playOut(simGame, simOpp, maxPlays);
+        }
+    }
+
+    /** Phase actions start priority with the active player, not the controller of the top trigger. */
+    private static void resolveLookaheadPhase(final Game simGame, final Player resolverOpponent, final Config cfg) {
+        if (cfg.opponentResponses) {
+            AITimeoutTracker.check();
+            checkRolloutDeadline();
+            resolveInPriorityOrder(simGame, simGame.getPhaseHandler().getPlayerTurn(), null, cfg, 0,
+                    resolverOpponent);
+        } else {
+            GameSimulator.resolveStack(simGame, resolverOpponent);
+        }
     }
 
     /** The value of a sample in which the AI is dead by the end of the opponent's turn. */
@@ -3165,7 +3188,7 @@ public final class FlatMonteCarloPicker {
      * here. Without them it stops at {@code floor} objects, leaving those for the AI's follow-ups.
      */
     static void resolveWithResponses(final Game simGame, final Player simAi, final Config cfg, final int floor) {
-        resolveInPriorityOrder(simGame, simAi, null, cfg, cfg.opponentResponses ? 0 : floor);
+        resolveInPriorityOrder(simGame, simAi, null, cfg, cfg.opponentResponses ? 0 : floor, simAi.getWeakestOpponent());
     }
 
     /**
@@ -3174,13 +3197,13 @@ public final class FlatMonteCarloPicker {
      */
     static void resolveAfterPass(final Game simGame, final Player simAi, final Config cfg) {
         if (cfg.opponentResponses) {
-            resolveInPriorityOrder(simGame, simAi, simAi, cfg, 0);
+            resolveInPriorityOrder(simGame, simAi, simAi, cfg, 0, simAi.getWeakestOpponent());
         }
     }
 
     /** The loop behind both: {@code simAi} gets priority first; {@code passed}, if not null, has already passed. */
     private static void resolveInPriorityOrder(final Game simGame, final Player simAi, Player passed, final Config cfg,
-                                               final int floor) {
+                                               final int floor, final Player resolverOpponent) {
         int responses = 0;
         int manaActivations = 0;
         GameSimulator.TopResolver resolver = null;
@@ -3204,7 +3227,7 @@ public final class FlatMonteCarloPicker {
                 continue; // a new round of priority
             }
             if (resolver == null) {
-                resolver = new GameSimulator.TopResolver(simGame, simAi.getWeakestOpponent());
+                resolver = new GameSimulator.TopResolver(simGame, resolverOpponent);
             }
             resolver.resolveTop();
             first = simGame.getPhaseHandler().getPlayerTurn(); // after a resolution the active player gets priority
@@ -3294,7 +3317,7 @@ public final class FlatMonteCarloPicker {
     }
 
     /** What a held-up instant-speed card is for. Decides how much it is worth to keep the mana open for it. */
-    enum HoldKind { COUNTER, REMOVAL, TRICK, FLASH_ETB_INTERACTION, FLASH_CREATURE, OTHER }
+    enum HoldKind { COUNTER, REMOVAL, TRICK, FLASH_ETB_INTERACTION, FLASH_PROTECTION_AURA, FLASH_CREATURE, OTHER }
 
     /** Per mana value, in evaluator points. Removal and tricks only matter when there is something to use them on. */
     private static final int HOLD_REMOVAL_PER_CMC = 16;
@@ -3362,12 +3385,124 @@ public final class FlatMonteCarloPicker {
         if (trick) {
             return HoldKind.TRICK;
         }
+        if (!flashAuraProtection(c).isEmpty()) {
+            return HoldKind.FLASH_PROTECTION_AURA;
+        }
         if (c.isCreature() && c.hasKeyword(Keyword.FLASH) && etbStackInteractionTargets(c) != 0) {
             return HoldKind.FLASH_ETB_INTERACTION;
         }
         return c.isCreature() ? HoldKind.FLASH_CREATURE : HoldKind.OTHER;
     }
 
+    private static final Set<String> SIMPLE_PROTECTION_AURA_PARAMS = Set.of("Mode", "AffectedDefined", "Affected",
+            "AddKeyword", "Description", "IsPresent", "AddPower", "AddToughness");
+
+    /** Read actual enchantment static effects. Ward is intentionally excluded: granting it after a spell
+     * was aimed at the creature does not trigger Ward. Do not treat arbitrary conditional scripts as active. */
+    private static Set<Keyword> flashAuraProtection(final Card c) {
+        final Set<Keyword> result = EnumSet.noneOf(Keyword.class);
+        if (!c.isAura() || !c.hasKeyword(Keyword.FLASH)) {
+            return result;
+        }
+        for (final StaticAbility st : c.getStaticAbilities()) {
+            if (!st.getMode().contains(StaticAbilityMode.Continuous)
+                    || !"Enchanted".equals(st.getParam("AffectedDefined"))
+                    || !Set.of("Creature", "Permanent").contains(st.getParamOrDefault("Affected", ""))
+                    || !SIMPLE_PROTECTION_AURA_PARAMS.containsAll(st.getMapParams().keySet())
+                    || st.hasParam("IsPresent") && !"Card.Self+ThisTurnEntered".equals(st.getParam("IsPresent"))) {
+                continue;
+            }
+            // Self+ThisTurnEntered is not true in hand; it will be true on the turn a flash Aura resolves.
+            for (final String value : st.getParamOrDefault("AddKeyword", "").split("\\s*&\\s*")) {
+                if ("Hexproof".equals(value)) {
+                    result.add(Keyword.HEXPROOF);
+                } else if ("Shroud".equals(value)) {
+                    result.add(Keyword.SHROUD);
+                } else if ("Indestructible".equals(value)) {
+                    result.add(Keyword.INDESTRUCTIBLE);
+                } else if (value.startsWith("Protection:") || value.startsWith("Protection from ")) {
+                    result.add(Keyword.PROTECTION);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Set<Keyword> newProtection(final Card target, final Set<Keyword> protection) {
+        final Set<Keyword> result = EnumSet.noneOf(Keyword.class);
+        for (final Keyword keyword : protection) {
+            if (keyword == Keyword.HEXPROOF || keyword == Keyword.SHROUD) {
+                if (!target.hasKeyword(Keyword.HEXPROOF) && !target.hasKeyword(Keyword.SHROUD)) {
+                    result.add(keyword);
+                }
+            } else if (!target.hasKeyword(keyword)) {
+                result.add(keyword);
+            }
+        }
+        return result;
+    }
+
+    /** A public targeted hostile spell can matter even after the opponent has used its last card. */
+    private static boolean pendingTargetedThreat(final Player ai, final Card target, final Set<Keyword> protection) {
+        final boolean targetDenial = protection.contains(Keyword.HEXPROOF) || protection.contains(Keyword.SHROUD);
+        for (final var entry : ai.getGame().getStack()) {
+            final SpellAbility root = entry.getSpellAbility();
+            if (root.getActivatingPlayer() == null || !root.getActivatingPlayer().isOpponentOf(ai)) {
+                continue;
+            }
+            for (SpellAbility a = root; a != null; a = a.getSubAbility()) {
+                if (a.getApi() == null || !a.usesTargeting() || !a.getTargets().contains(target)) {
+                    continue;
+                }
+                switch (a.getApi()) {
+                    case Destroy:
+                        if (targetDenial || protection.contains(Keyword.INDESTRUCTIBLE)) {
+                            return true;
+                        }
+                        break;
+                    case DealDamage:
+                        if (targetDenial) {
+                            return true;
+                        }
+                        break;
+                    case ChangeZone:
+                        if (targetDenial && a.getParamOrDefault("Origin", "").contains("Battlefield")) {
+                            return true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean canHoldProtection(final Card aura, final Player ai, final int opponentCards) {
+        final Set<Keyword> protection = flashAuraProtection(aura);
+        for (final SpellAbility original : aura.getSpellAbilities()) {
+            if (!original.isSpell() || !original.usesTargeting() || original.getApi() != ApiType.Attach) {
+                continue;
+            }
+            final SpellAbility cast = original.copy(aura, ai, false);
+            cast.setActivatingPlayer(ai);
+            for (final Card target : ai.getCreaturesInPlay()) {
+                cast.resetTargets();
+                final Set<Keyword> gained = newProtection(target, protection);
+                if (gained.isEmpty() || ComputerUtilCard.isUselessCreature(ai, target)
+                        || !cast.canTarget(target)
+                        || opponentCards == 0 && !pendingTargetedThreat(ai, target, gained)) {
+                    continue;
+                }
+                // The aggregate available mana is not proof of the colored cost or target legality.
+                cast.getTargets().add(target);
+                if (cast.canPlay() && ComputerUtilCost.canPayCost(cast, ai, false)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     /**
      * The stack object types that this creature can interact with when its ETB trigger resolves.
      * The effect is read from the actual trigger script, not the card name, so new cards inherit the behaviour.
@@ -3503,6 +3638,9 @@ public final class FlatMonteCarloPicker {
                 return HOLD_REMOVAL_PER_CMC * cmc / (opponentHasCreatures ? 1 : 2);
             case TRICK:
                 return aiHasCreatures ? HOLD_TRICK_PER_CMC * cmc : HOLD_TRICK_PER_CMC * cmc / 3;
+            case FLASH_PROTECTION_AURA:
+                // A conditional answer to an opposing play, not a second board-evaluation bonus.
+                return canHoldProtection(c, simAi, opponentCards) ? HOLD_REMOVAL_PER_CMC * cmc : 0;
             case FLASH_ETB_INTERACTION: {
                 final int targets = etbStackInteractionTargets(c);
                 final boolean canInteractWithSpell = (targets & ETB_STACK_SPELL) != 0 && opponentCards > 0;

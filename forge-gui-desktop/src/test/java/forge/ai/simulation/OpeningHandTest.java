@@ -855,6 +855,47 @@ public class OpeningHandTest extends AITest {
         AssertJUnit.assertFalse(OpeningHand.isKeyCard(elves, DeckPlan.Archetype.CONTROL));
     }
 
+    @Test
+    public void twoForestAggroOpeningCannotCastItsOnlyMatchingSpell() {
+        setUp(0, 0);
+        emptyLibrary();
+        for (int i = 0; i < 9; i++) {
+            addCardToZone("Forest", ai, ZoneType.Library);
+        }
+        for (int i = 0; i < 11; i++) {
+            addCardToZone("Swamp", ai, ZoneType.Library);
+        }
+        for (int i = 0; i < 33; i++) {
+            addCardToZone("Grizzly Bears", ai, ZoneType.Library);
+        }
+        final CardCollection cards = hand("Forest", "Forest", "Reassembling Skeleton", "Stab",
+                "Vengeful Bloodwitch", "Wardens of the Cycle", "Holo-Engineer");
+        AssertJUnit.assertTrue("the old colour-only gate sees two green pips", castsSomething(cards));
+        AssertJUnit.assertFalse("the only matching spell costs four, not two or three",
+                OpeningHand.hasAffordableEarlySpell(cards, ai));
+        AssertJUnit.assertFalse("seven-card aggro hand must not wait for two land draws",
+                OpeningHand.keep(ai, cards, 0, false, DeckPlan.of(DeckPlan.Archetype.AGGRO), 4));
+    }
+
+    @Test
+    public void nearTermOpeningAcceptsPayableSpellAndOneLandShort() {
+        setUp(0, 0);
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Grizzly Bears"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Centaur Courser"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Llanowar Elves", "Holo-Engineer"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Ornithopter", "Holo-Engineer"), ai));
+        AssertJUnit.assertFalse(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Holo-Engineer"), ai));
+    }
+
+    @Test
+    public void nearTermOpeningLeavesSpecialCostsAndLandsToExistingPolicy() {
+        setUp(0, 0);
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Force of Vigor"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Hydra Broodmaster", "Walking Ballista"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Forest", "Bala Ged Recovery"), ai));
+        AssertJUnit.assertTrue(OpeningHand.hasAffordableEarlySpell(hand("Forest", "Jungle Hollow", "Holo-Engineer"), ai));
+    }
+
     private boolean castsSomething(final CardCollection cards) {
         ai.getGame().getAction().checkStateEffects(true);
         return OpeningHand.castsSomething(cards, ai);

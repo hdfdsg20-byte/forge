@@ -155,6 +155,9 @@ public final class ActivationGuard {
                     return null;
                 }
             }
+            if (forge.ai.ability.ChooseCardAi.emptyOpponentChoiceAndGraveyardExile(ai, sa)) {
+                return "nothing-to-affect";
+            }
             if (givesMoreThanItTakes(ai, sa)) {
                 return "gift-exceeds-target";
             }

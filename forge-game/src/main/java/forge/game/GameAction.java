@@ -1968,7 +1968,7 @@ public class GameAction {
             final Zone zoneFrom = game.getZoneOf(c);
 
             // card copies are allowed on the stack
-            if (zoneFrom.is(ZoneType.Stack) && c.getCopiedPermanent() != null) {
+            if (zoneFrom.is(ZoneType.Stack) && (c.getCopiedPermanent() != null || c.getCurrentStateName() == CardStateName.PreparedSpell)) {
                 return false;
             }
 

@@ -56,6 +56,11 @@ public class TriggerHandler {
         game = gameState;
     }
 
+    /** Read-only snapshot for simulation copying; callers must not reuse trigger objects across games. */
+    public final List<Trigger> getPendingDelayedTriggers() {
+        return List.copyOf(delayedTriggers);
+    }
+
     public final void registerDelayedTrigger(final Trigger trig) {
         delayedTriggers.add(trig);
     }

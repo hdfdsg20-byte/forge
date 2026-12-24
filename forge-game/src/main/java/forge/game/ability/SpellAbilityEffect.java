@@ -647,6 +647,14 @@ public abstract class SpellAbilityEffect implements IHasForgeParams {
         return cards;
     }
 
+    /** Re-register an existing native Warp obligation in an already isolated game, without casting again. */
+    public static void restorePendingWarpExile(final SpellAbility cast, final Card permanent) {
+        if (cast.isWarp() && cast.getHostCard() == permanent && permanent.isInPlay()
+                && cast.getActivatingPlayer().getGame() == permanent.getGame()) {
+            registerDelayedTrigger(cast, "Exile", List.of(permanent));
+        }
+    }
+
     protected static void registerDelayedTrigger(final SpellAbility sa, String location, final Iterable<Card> crds) {
         boolean intrinsic = sa.isIntrinsic();
         boolean your = location.startsWith("Your");

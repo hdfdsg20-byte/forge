@@ -3,6 +3,8 @@ package forge.ai.ability;
 import com.google.common.collect.Lists;
 import forge.ai.*;
 import forge.game.Game;
+import forge.game.ability.ApiType;
+import forge.game.trigger.TriggerType;
 import forge.game.card.*;
 import forge.game.combat.Combat;
 import forge.game.keyword.Keyword;
@@ -44,6 +46,11 @@ public class ChooseCardAi extends SpellAbilityAi {
             sa.resetTargets();
             // search targetable Opponents
             final List<Player> oppList = ai.getOpponents().filter(PlayerPredicates.isTargetableBy(sa));
+            // Opponent chooses a creature to lose, then both that creature and their graveyard are exiled.
+            // Do not spend the card and mana when both independent effects are empty.
+            if (isOpponentChoiceAndGraveyardExile(sa) && !hasOtherCastBenefit(ai, sa)) {
+                oppList.removeIf(p -> !edictHasEffect(p));
+            }
 
             if (oppList.isEmpty()) {
                 return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
@@ -52,6 +59,44 @@ public class ChooseCardAi extends SpellAbilityAi {
             sa.getTargets().add(oppList.get(0));
         }
         return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
+    }
+
+    /** Exact structural shape: a targeted opponent chooses their own creature, and the sole subsequent effect
+     * exiles that choice plus their graveyard. Generic ChooseCard and other sub-ability chains are unaffected. */
+    private static boolean isOpponentChoiceAndGraveyardExile(final SpellAbility sa) {
+        final SpellAbility exile = sa.getSubAbility();
+        return sa.isSpell() && sa.getApi() == ApiType.ChooseCard && sa.usesTargeting()
+                && "Opponent".equals(sa.getParam("ValidTgts")) && sa.hasParam("Mandatory")
+                && "Creature.TargetedPlayerCtrl".equals(sa.getParam("Choices"))
+                && sa.getMaxTargets() == 1 && exile != null && exile.getApi() == ApiType.ChangeZoneAll
+                && exile.getSubAbility() == null && !exile.usesTargeting()
+                && "Battlefield,Graveyard".equals(exile.getParam("Origin"))
+                && "Exile".equals(exile.getParam("Destination")) && "Targeted".equals(exile.getParam("DefinedPlayer"))
+                && "Card.ChosenCard,Card.TargetedPlayerOwn+inZoneGraveyard".equals(exile.getParam("ChangeType"));
+    }
+
+    private static boolean edictHasEffect(final Player opponent) {
+        return !opponent.getCreaturesInPlay().isEmpty() || !opponent.getCardsIn(ZoneType.Graveyard).isEmpty();
+    }
+
+    private static boolean hasOtherCastBenefit(final Player ai, final SpellAbility sa) {
+        final Card source = sa.getHostCard();
+        if (source.hasKeyword(Keyword.CASCADE) || source.hasKeyword(Keyword.STORM)
+                || source.hasKeyword(Keyword.REBOUND) || source.hasKeyword(Keyword.GRAVESTORM)) return true;
+        final CardCollection possible = new CardCollection(ai.getCardsIn(ZoneType.Battlefield));
+        possible.addAll(ai.getCardsIn(ZoneType.Command));possible.add(source);
+        for (Card card : possible) for (var t : card.getTriggers()) {
+            if (t.getMode() == TriggerType.SpellCast || t.getMode() == TriggerType.SpellAbilityCast
+                    || t.getMode() == TriggerType.SpellCastOrCopy || t.getMode() == TriggerType.CommitCrime
+                    || t.getMode() == TriggerType.ManaExpend) return true;
+        }
+        return false;
+    }
+
+    /** The normal chooser and FlatMC discovery both need this distinction: a legal player target is not a useful effect. */
+    public static boolean emptyOpponentChoiceAndGraveyardExile(final Player ai, final SpellAbility sa) {
+        return isOpponentChoiceAndGraveyardExile(sa) && !hasOtherCastBenefit(ai, sa)
+                && ai.getOpponents().stream().filter(p -> sa.canTarget(p)).noneMatch(ChooseCardAi::edictHasEffect);
     }
 
     /**

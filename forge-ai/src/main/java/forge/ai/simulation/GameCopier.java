@@ -237,6 +237,8 @@ public class GameCopier {
             newGame.getPhaseHandler().getCombat().refreshAttackConstraints();
         }
 
+        copyPendingWarpExiles(newGame);
+
         if (copyStack)
             copyStack(origGame, newGame, gameObjectMap);
 
@@ -247,6 +249,35 @@ public class GameCopier {
         }
 
         return newGame;
+    }
+
+    /** Preserve only already registered, still-live native Warp end-step obligations. The original registry,
+     * not the card's AI hint, is authoritative; a card that left and re-entered is a new object. */
+    private void copyPendingWarpExiles(final Game newGame) {
+        for (final var trigger : origGame.getTriggerHandler().getPendingDelayedTriggers()) {
+            final SpellAbility spawning = trigger.getSpawningAbility();
+            final SpellAbility effect = trigger.getOverridingAbility();
+            if (spawning == null || !spawning.isWarp() || effect == null
+                    || trigger.getMode() != TriggerType.Phase || !trigger.isKeyword(forge.game.keyword.Keyword.WARP)
+                    || !"End Of Turn".equalsIgnoreCase(trigger.getParam("Phase"))
+                    || effect.getApi() != ApiType.ChangeZone || effect.usesTargeting()
+                    || !"DelayTriggerRememberedLKI".equals(effect.getParam("Defined"))
+                    || !"Battlefield".equals(effect.getParam("Origin")) || !"Exile".equals(effect.getParam("Destination"))
+                    || trigger.getTriggerRemembered().size() != 1
+                    || !(trigger.getTriggerRemembered().get(0) instanceof Card remembered)) continue;
+            final Card current = origGame.findById(remembered.getId());
+            if (current == null || !current.isInPlay() || current.getGameTimestamp() != remembered.getGameTimestamp()) continue;
+            final Card copied = cardMap.get(current);
+            final Player player = playerMap.get(spawning.getActivatingPlayer());
+            if (copied == null || player == null || !copied.isInPlay()) continue;
+            for (final SpellAbility candidate : copied.getAllSpellAbilities()) {
+                if (!candidate.isWarp() || !GameSimulator.samePrintedCost(spawning, candidate)) continue;
+                final SpellAbility cast = candidate.copy(copied, true);
+                cast.setActivatingPlayer(player);
+                SpellAbilityEffect.restorePendingWarpExile(cast, copied);
+                break;
+            }
+        }
     }
 
     private void copyStack(Game origGame, Game newGame, IEntityMap map) {
@@ -264,9 +295,27 @@ public class GameCopier {
             SpellAbility newSa = null;
             if (origSa.isSpell()) {
                 newSa = findSAInCard(origSa, newCard);
+                if (GameSimulator.hasAlternateAdditionalCost(origSa)) {
+                    newSa = findPaidAdditionalCostOnStack(origSa, newCard, map.map(origSa.getActivatingPlayer()));
+                }
             }
             if (newSa != null) {
                 newSa.setActivatingPlayer(map.map(origSa.getActivatingPlayer()));
+                newSa.setXManaCostPaid(origSa.getXManaCostPaid());
+                if (GameSimulator.hasAlternateAdditionalCost(origSa)) {
+                    newSa.setPaidLife(origSa.getAmountLifePaid());
+                    for (var cell : origSa.getPaidHash().cellSet()) {
+                        for (Card paid : cell.getValue()) {
+                            Card paidCopy = cardMap.get(paid);
+                            if (paidCopy == null && !paid.isLKI()) {
+                                final Card current = newGame.findById(paid.getId());
+                                if (current != null && current.getGameTimestamp() == paid.getGameTimestamp()) paidCopy = current;
+                            }
+                            if (paidCopy == null) paidCopy = historicalCharacteristics(paid, newGame);
+                            newSa.addCostToHashList(paidCopy, cell.getRowKey(), cell.getColumnKey());
+                        }
+                    }
+                }
                 try {
                     SpellAbilityChoiceCopier.copyTargets(origSa, newSa, map::map);
                 } catch (final RuntimeException e) {
@@ -279,6 +328,41 @@ public class GameCopier {
                 stackMap.put(origSa, newSa);
             }
         } 
+    }
+
+    /** A stack spell has already paid its additional cost. Rebuild the exact selected printed variant without
+     * asking whether that cost can now be paid again. Never choose a different or unexpanded variant. */
+    private static SpellAbility findPaidAdditionalCostOnStack(final SpellAbility source, final Card host, final Player payer) {
+        for (SpellAbility printed : host.getAllSpellAbilities()) {
+            if (!printed.isSpell()) continue;
+            printed.setActivatingPlayer(payer);
+            for (SpellAbility variant : GameActionUtil.getAdditionalCostSpell(printed, false)) {
+                if (!source.getDescription().startsWith(variant.getDescription())) continue;
+                SpellAbility copied = SpellAbilityChoiceCopier.copyCastChoices(source, variant, payer);
+                if (copied != null && GameSimulator.samePrintedCost(source, copied)) return copied;
+            }
+        }
+        return null;
+    }
+
+    /** Detached card characteristics preserve a historic payment without retaining original-game references. */
+    private Card historicalCharacteristics(final Card lki, final Game newGame) {
+        final Card history = new Card(lki.getId(), lki.getPaperCard(), newGame, null, true);
+        history.setOwner(playerMap.get(lki.getOwner()));
+        history.setController(playerMap.get(lki.getController()), 0);
+        history.setName(lki.getName());history.setType(new CardType(lki.getType()));history.setColor(lki.getColor());
+        history.setGamePieceType(lki.getGamePieceType());history.setTokenCard(lki.isTokenCard());
+        history.setLKICMC(lki.getCMC());history.setBasePower(lki.getCurrentPower());history.setBaseToughness(lki.getCurrentToughness());
+        history.setCounters(HashMultiset.create(lki.getCounters()));history.setGameTimestamp(lki.getGameTimestamp());
+        history.setLayerTimestamp(lki.getLayerTimestamp());history.setTurnInZone(lki.getTurnInZone());
+        if (lki.getLastKnownZone() != null) {
+            final var zone = lki.getLastKnownZone();
+            if (zone.getZoneType() == ZoneType.Stack) history.setLastKnownZone(newGame.getStackZone());
+            else if (zone.getPlayer() != null && playerMap.get(zone.getPlayer()) != null) {
+                history.setLastKnownZone(playerMap.get(zone.getPlayer()).getZone(zone.getZoneType()));
+            }
+        }
+        return history;
     }
 
     /**

@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Predicate;
 
 public class AttachAi extends SpellAbilityAi {
@@ -71,18 +72,26 @@ public class AttachAi extends SpellAbilityAi {
 
         // Attach spells always have a target
         final TargetRestrictions tgt = sa.getTargetRestrictions();
+        boolean protectionResponse = false;
         if (tgt != null) {
             sa.resetTargets();
-            AiAbilityDecision attachDecision = attachPreference(sa, tgt, false);
-            if (!attachDecision.willingToPlay()) {
-                return attachDecision;
+            // A flash protection Aura can save a creature that ordinary pump selection rejects as unsafe.
+            Card threatened = protectionResponseTarget(ai, sa);
+            if (threatened != null) {
+                sa.getTargets().add(threatened);
+                protectionResponse = true;
+            } else {
+                AiAbilityDecision attachDecision = attachPreference(sa, tgt, false);
+                if (!attachDecision.willingToPlay()) {
+                    return attachDecision;
+                }
             }
         }
 
         boolean advancedFlash = AiProfileUtil.getBoolProperty(ai, AiProps.FLASH_ENABLE_ADVANCED_LOGIC);
 
         if ((source.hasKeyword(Keyword.FLASH) || (!ai.canCastSorcery() && sa.canCastTiming(ai)))
-                && source.isAura() && advancedFlash && !doAdvancedFlashAuraLogic(ai, sa, sa.getTargetCard())) {
+                && source.isAura() && advancedFlash && !protectionResponse && !doAdvancedFlashAuraLogic(ai, sa, sa.getTargetCard())) {
             return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
         }
 
@@ -94,6 +103,79 @@ public class AttachAi extends SpellAbilityAi {
         }
 
         return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
+    }
+
+    // Recognize only simple enchanted-object static protection, unconditionally active after attachment
+    // or granted by entering this turn. Unknown conditions, protection variants and Ward are not assumed.
+    private static Set<Keyword> flashAuraTargetProtection(Card aura) {
+        final Set<Keyword> protection = Sets.newHashSet();
+        final Set<String> supported = Set.of("Mode", "AffectedDefined", "Affected", "AddKeyword", "Description",
+                "IsPresent", "AddPower", "AddToughness");
+        for (StaticAbility ability : aura.getStaticAbilities()) {
+            if (ability.isSuppressed() || !ability.checkMode(StaticAbilityMode.Continuous)
+                    || !supported.containsAll(ability.getMapParams().keySet())
+                    || !"Enchanted".equals(ability.getParam("AffectedDefined"))
+                    || !Set.of("Creature", "Permanent").contains(ability.getParamOrDefault("Affected", ""))
+                    || ability.hasParam("IsPresent") && !"Card.Self+ThisTurnEntered".equals(ability.getParam("IsPresent"))) {
+                continue;
+            }
+            for (String keyword : ability.getParamOrDefault("AddKeyword", "").split(" & ")) {
+                if ("Hexproof".equals(keyword)) protection.add(Keyword.HEXPROOF);
+                if ("Shroud".equals(keyword)) protection.add(Keyword.SHROUD);
+            }
+        }
+        return protection;
+    }
+
+    private static boolean isImmediateTargetThreat(SpellAbility spell, Card target) {
+        final ApiType api = spell.getApi();
+        final boolean destructible = !target.hasKeyword(Keyword.INDESTRUCTIBLE);
+        if (api == ApiType.Destroy) return destructible;
+        if (api == ApiType.ChangeZone) {
+            return "Battlefield".equals(spell.getParam("Origin"))
+                    && Set.of("Hand", "Exile").contains(spell.getParamOrDefault("Destination", ""));
+        }
+        if (api == ApiType.DealDamage && destructible && !spell.isDividedAsYouChoose()
+                && !spell.hasParam("DivideEvenly") && !spell.hasParam("DividerOnResolution")) {
+            final int damage = AbilityUtils.calculateAmount(spell.getHostCard(), spell.getParam("NumDmg"), spell);
+            return ComputerUtilCombat.predictDamageTo(target, damage, spell.getHostCard(), false)
+                    >= target.getNetToughness() - target.getDamage();
+        }
+        if (api == ApiType.Pump && spell.hasParam("NumDef")) {
+            final int toughness = AbilityUtils.calculateAmount(spell.getHostCard(), spell.getParam("NumDef"), spell);
+            return toughness < 0 && (target.getNetToughness() + toughness <= 0
+                    || destructible && target.getNetToughness() + toughness <= target.getDamage());
+        }
+        return false;
+    }
+
+    private static Card protectionResponseTarget(Player ai, SpellAbility sa) {
+        final Card source = sa.getHostCard();
+        if (!sa.isSpell() || !source.isAura() || sa.isCurse() || source.hasSVar("DontEquip")
+                || !(source.hasKeyword(Keyword.FLASH) || !ai.canCastSorcery() && sa.canCastTiming(ai))
+                || sa.getTargetRestrictions().getMinTargets(source, sa) != 1
+                || sa.getTargetRestrictions().getMaxTargets(source, sa) != 1
+                || ai.getGame().getStack().isEmpty()) return null;
+        final Set<Keyword> protection = flashAuraTargetProtection(source);
+        if (protection.isEmpty()) return null;
+        final SpellAbility threat = ai.getGame().getStack().peekAbility();
+        if (threat == null || threat.getActivatingPlayer() == null || !threat.getActivatingPlayer().isOpponentOf(ai)
+                || !threat.usesTargeting()) return null;
+
+        // Do not assume newly gained protection will stop a target where an active static can ignore it.
+        for (Card card : ai.getGame().getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+            for (StaticAbility ability : card.getStaticAbilities()) {
+                if (ability.checkConditions(StaticAbilityMode.IgnoreHexproof)) protection.remove(Keyword.HEXPROOF);
+                if (ability.checkConditions(StaticAbilityMode.IgnoreShroud)) protection.remove(Keyword.SHROUD);
+            }
+        }
+        if (protection.isEmpty()) return null;
+        final CardCollection targets = CardLists.filter(threat.getTargets().getTargetCards(), card ->
+                card.getController() == ai && card.isCreature() && card.isInPlay()
+                        && !card.hasKeyword(Keyword.HEXPROOF) && !card.hasKeyword(Keyword.SHROUD)
+                        && card.canBeTargetedBy(threat) && sa.canTarget(card)
+                        && CardPredicates.canBeAttached(source, sa).test(card) && isImmediateTargetThreat(threat, card));
+        return ComputerUtilCard.getBestCreatureAI(ComputerUtil.filterAITgts(sa, ai, targets, true));
     }
 
     private boolean doAdvancedFlashAuraLogic(Player ai, SpellAbility sa, Card attachTarget) {
